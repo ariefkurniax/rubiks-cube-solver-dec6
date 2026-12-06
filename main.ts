@@ -1221,7 +1221,7 @@ function solveCube(cube, caps) {
 
 const BUDGET = {
   quick: 1000000,
-  globalNodes: 18000000,
+  globalNodes: 24000000,
   passes: [
     { cap: 1200000, maxD1: 12, mode: 'enum' },
     { cap: 1200000, maxD1: 12, mode: 'enum' },
