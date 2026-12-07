@@ -4,21 +4,28 @@
 // Algorithm: Kociemba two-phase search, strengthened:
 //   * phase 1 brings the cube into the subgroup G1 (corner twist 0, edge flip 0,
 //     slice edges in the slice) guided by three BFS pruning tables
-//     (twist x slice, flip x slice, twist x flip) and a corner-permutation
-//     distance bound;
+//     (twist x slice, flip x slice, twist x flip), the exact phase-1 distance
+//     table (depth <= 7) as a child lower bound, and a (cornerPerm x slice)
+//     projection bound on the total remaining moves;
 //   * phase 2 solves inside G1 with the 10 subgroup moves, guided by two BFS
 //     pruning tables (cornerPerm x slicePerm, edgePerm x slicePerm);
 //   * two phase-1 engines search for strictly shorter totals: complete
 //     enumeration per phase-1 depth (immediate exact-bound phase-2 attempts
 //     tighten the total mid-enumeration, then slack rounds), and a
-//     meet-in-the-middle search against a precomputed exact phase-1 distance
-//     table (depth <= 7) that enumerates canonical shortest paths to G1;
-//   * improvement passes repeat the search on transformed cubes — the inverse
-//     cube and whole-cube rotations that change the subgroup axis — under
-//     deterministic node caps (never the clock, so reruns are byte-identical);
-//   * the 10 cubes of a set share one global node budget through escalating
-//     passes, longest current solutions first; cubes stop at 14 moves (par is
-//     at least 14) or when a frame is proven complete;
+//     meet-in-the-middle search against the exact phase-1 distance table that
+//     enumerates canonical shortest paths to G1 with half its budget reserved
+//     for phase-2 completions;
+//   * improvement search runs on transformed cubes — the inverse cube and
+//     whole-cube rotations that change the subgroup axis. A complete
+//     enumeration proof depends only on the axis and inversion, so one
+//     representative frame per (axis, invert) pair is searched and proofs,
+//     including partial per-depth completions, transfer across orientations;
+//   * the 10 cubes of a set share one global node budget through an
+//     escalation pool: each (cube, axis) pair climbs cap stages for phase-1
+//     depths 12-15, always attempting the pair with the largest potential
+//     (current length minus the smallest phase-1+phase-2 bound seen); cubes
+//     stop at 14 moves (par is at least 14). Budgets are node counts only —
+//     the wall clock is never read, so reruns are byte-identical;
 //   * every accepted solution is canonicalized and verified on the cubie
 //     model before use.
 //
@@ -307,6 +314,7 @@ let twistMove, flipMove, sliceMove, cornerMove, edgeMove, slicePermMove;
 let pruneTwistSlice, pruneFlipSlice, pruneTwistFlip, pruneCornerSlice, pruneEdgeSlice;
 let lbTwistSlicePar, lbFlipSlicePar, lbTwistFlipPar;
 let cornerMove18, cornerDist;
+let distCornerSlice;
 let p1Keys, p1Dist;
 let SOLVED_SLICE;
 
@@ -415,6 +423,42 @@ function buildTables() {
     }
   }
 
+  // Projection bound over (cornerPerm, slice): BFS distance to (solved
+  // corners, slice edges in the slice). Any solution projects to a path in
+  // this graph, so the distance lower-bounds the total remaining moves; it
+  // dominates cornerDist alone. The BFS stops at depth 7: every unreached
+  // state is at distance 8 (only 20 states sit at distance 9), so filling
+  // 8 keeps the bound valid and near-exact at a fraction of the build cost.
+  distCornerSlice = new Uint8Array(40320 * 495).fill(255);
+  {
+    const dist = distCornerSlice;
+    const cm = cornerMove18, sm = sliceMove;
+    // One packed queue (index = cornerPerm * 495 + slice) keeps the build
+    // transient at a single 80 MB buffer.
+    const queue = new Int32Array(40320 * 495);
+    let head = 0, tail = 0;
+    dist[SOLVED_SLICE] = 0;
+    queue[tail++] = SOLVED_SLICE;
+    let levelEnd = tail;
+    for (let depth = 0; depth < 7; depth++) {
+      while (head < levelEnd) {
+        const idx = queue[head++];
+        const c = (idx / 495) | 0;
+        const s = idx - c * 495;
+        const cb = c * 18, sb = s * 18;
+        for (let m = 0; m < 18; m++) {
+          const nxt = cm[cb + m] * 495 + sm[sb + m];
+          if (dist[nxt] === 255) {
+            dist[nxt] = depth + 1;
+            queue[tail++] = nxt;
+          }
+        }
+      }
+      levelEnd = tail;
+    }
+    for (let i = 0; i < dist.length; i++) if (dist[i] === 255) dist[i] = 8;
+  }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -452,17 +496,33 @@ function radixSortPairs(keys, moves, n, tmpKeys, tmpMoves) {
 
 function buildPhase1Table() {
   const goalKey = p1Key(0, 0, SOLVED_SLICE);
-  let accKeys = new Uint32Array([goalKey]);
-  let accDist = new Uint8Array([0]);
+  // Accumulated sorted keys live in one growable buffer. Each chunk merge
+  // shifts the accumulated run to the tail of the buffer (copyWithin) and
+  // merges forward in place, so the build never holds two copies of the
+  // table or a JS-array frontier (both previously pushed peak RSS over
+  // the 512 MB budget).
+  let accBuf = new Uint32Array(1024);
+  let accDistBuf = new Uint8Array(1024);
+  accBuf[0] = goalKey;
+  accDistBuf[0] = 0;
+  let accLen = 1;
   let frontier = new Uint32Array([goalKey]);
-  const CHUNK = 250000;
+  const CHUNK = 125000;
+  // Chunk scratch is allocated once and reused across chunks and levels:
+  // repeated multi-megabyte allocations otherwise linger in RSS.
+  const cKeys = new Uint32Array(CHUNK * 18);
+  const cMoves = new Uint8Array(CHUNK * 18);
+  const tKeys = new Uint32Array(CHUNK * 18);
+  const tMoves = new Uint8Array(CHUNK * 18);
+  // Next-frontier buffer, sized for the largest level (12.07M keys at
+  // depth 7) and reused; the growth fallback below keeps it correct for
+  // any level size.
+  let nextBuf = new Uint32Array(13000000);
   for (let level = 1; level <= 7; level++) {
-    const newKeysAll = [];
+    let nextLen = 0;
     for (let start = 0; start < frontier.length; start += CHUNK) {
       const end = Math.min(frontier.length, start + CHUNK);
       const cn = (end - start) * 18;
-      const cKeys = new Uint32Array(cn);
-      const cMoves = new Uint8Array(cn);
       let ci = 0;
       for (let fi = start; fi < end; fi++) {
         const k = frontier[fi];
@@ -476,45 +536,58 @@ function buildPhase1Table() {
           ci++;
         }
       }
-      const tKeys = new Uint32Array(cn);
-      const tMoves = new Uint8Array(cn);
       radixSortPairs(cKeys, cMoves, cn, tKeys, tMoves);
-      // Merge chunk children into accumulated (both sorted by key).
-      const mergedKeys = new Uint32Array(accKeys.length + cn);
-      const mergedDist = new Uint8Array(accKeys.length + cn);
-      let ai = 0, bi = 0, mi = 0;
-      const chunkNew = [];
-      while (ai < accKeys.length || bi < cn) {
-        const ak = ai < accKeys.length ? accKeys[ai] : Infinity;
+      if (accBuf.length < accLen + cn) {
+        const cap = accLen + cn;
+        const nb = new Uint32Array(cap);
+        nb.set(accBuf.subarray(0, accLen));
+        const nd = new Uint8Array(cap);
+        nd.set(accDistBuf.subarray(0, accLen));
+        accBuf = nb;
+        accDistBuf = nd;
+      }
+      // Merge chunk children into accumulated (both sorted by key). The
+      // accumulated run moves to [cn, cn + accLen); the write index never
+      // passes the accumulated read index, so the merge is safe in place.
+      accBuf.copyWithin(cn, 0, accLen);
+      accDistBuf.copyWithin(cn, 0, accLen);
+      let ai = cn;
+      const aEnd = cn + accLen;
+      let bi = 0, mi = 0;
+      while (ai < aEnd || bi < cn) {
+        const ak = ai < aEnd ? accBuf[ai] : Infinity;
         const bk = bi < cn ? cKeys[bi] : Infinity;
         if (bk < ak) {
           const key = bk;
           while (bi < cn && cKeys[bi] === key) bi++;
-          mergedKeys[mi] = key;
-          mergedDist[mi] = level;
+          accBuf[mi] = key;
+          accDistBuf[mi] = level;
           mi++;
-          chunkNew.push(key);
+          if (nextLen === nextBuf.length) {
+            const nb = new Uint32Array(nextBuf.length + (nextBuf.length >> 1));
+            nb.set(nextBuf);
+            nextBuf = nb;
+          }
+          nextBuf[nextLen++] = key;
         } else if (ak < bk) {
-          mergedKeys[mi] = ak;
-          mergedDist[mi] = accDist[ai];
+          accBuf[mi] = ak;
+          accDistBuf[mi] = accDistBuf[ai];
           mi++;
           ai++;
         } else {
-          mergedKeys[mi] = ak;
-          mergedDist[mi] = accDist[ai];
+          accBuf[mi] = ak;
+          accDistBuf[mi] = accDistBuf[ai];
           while (bi < cn && cKeys[bi] === ak) bi++;
           mi++;
           ai++;
         }
       }
-      accKeys = mergedKeys.slice(0, mi);
-      accDist = mergedDist.slice(0, mi);
-      for (const k of chunkNew) newKeysAll.push(k);
+      accLen = mi;
     }
-    frontier = Uint32Array.from(newKeysAll);
+    frontier = nextBuf.slice(0, nextLen);
   }
-  p1Keys = accKeys;
-  p1Dist = accDist;
+  p1Keys = accBuf.subarray(0, accLen);
+  p1Dist = accDistBuf.subarray(0, accLen);
   buildP1Offsets();
 }
 
@@ -550,7 +623,7 @@ function p1Lookup(key) {
   const cached = _p1Cache.get(key);
   if (cached !== undefined) return cached;
   const result = p1LookupRaw(key);
-  if (_p1Cache.size < 3000000) _p1Cache.set(key, result);
+  if (_p1Cache.size < 400000) _p1Cache.set(key, result);
   return result;
 }
 
@@ -625,6 +698,36 @@ function phase1LB(twist, flip, slice, par) {
   return m;
 }
 
+// Strengthened phase-1 lower bound for a child state: the three pair bounds
+// plus the exact table distance when the pair bound is <= 7 (a table miss
+// proves the exact distance is at least 8). The exact distance is over all
+// 18 moves, so it stays a valid bound under move-order pruning.
+function phase1ChildLB(twist, flip, slice, par, needExact = true) {
+  // The parity-expanded tables hold the plain pair distances in both slots
+  // (see buildTables), so the plain tables are indexed directly.
+  let lb = pruneTwistSlice[twist * 495 + slice];
+  const b = pruneFlipSlice[flip * 495 + slice];
+  if (b > lb) lb = b;
+  const c = pruneTwistFlip[twist * 2048 + flip];
+  if (c > lb) lb = c;
+  if (needExact && lb <= 7) {
+    const tf = twist * 2048 + flip;
+    const key = tf * 495 + slice;
+    let lo = p1Offsets[tf];
+    let hi = p1Offsets[tf + 1] - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = p1Keys[mid];
+      if (v === key) { found = mid; break; }
+      if (v < key) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    lb = found >= 0 ? p1Dist[found] : 8;
+  }
+  return lb;
+}
+
 function phase2LB(corner, edge, slicePerm) {
   const a = pruneCornerSlice[corner * 24 + slicePerm];
   const b = pruneEdgeSlice[edge * 24 + slicePerm];
@@ -662,12 +765,14 @@ const _o1s = new Int32Array(18 * 32);
 const _o1c = new Int32Array(18 * 32);
 const _o1p = new Int32Array(18 * 32);
 const _o1ord = new Int32Array(18 * 32);
+const _o1key = new Int32Array(18 * 32);
+const _o1dcs = new Int32Array(18 * 32);
 const _cnt = new Int32Array(32);
 
-// Counting sort of _o1lb[base..base+n) into _o1ord (indices by ascending lb).
+// Counting sort of _o1key[base..base+n) into _o1ord (indices by ascending key).
 function countingOrder(base, n) {
   _cnt.fill(0);
-  for (let k = 0; k < n; k++) _cnt[_o1lb[base + k] > 31 ? 31 : _o1lb[base + k]]++;
+  for (let k = 0; k < n; k++) _cnt[_o1key[base + k] > 31 ? 31 : _o1key[base + k]]++;
   let sum = 0;
   for (let v = 0; v < 32; v++) {
     const c = _cnt[v];
@@ -675,7 +780,7 @@ function countingOrder(base, n) {
     sum += c;
   }
   for (let k = 0; k < n; k++) {
-    const v = _o1lb[base + k] > 31 ? 31 : _o1lb[base + k];
+    const v = _o1key[base + k] > 31 ? 31 : _o1key[base + k];
     _o1ord[base + _cnt[v]++] = k;
   }
 }
@@ -686,6 +791,25 @@ function permuteEp(ep, m) {
   const mep = MOVES[m].ep;
   for (let to = 0; to < 12; to++) _tep[to] = ep[mep[to]];
   ep.set(_tep);
+}
+
+// Reconstruct the edge permutation after a move path from the root ep.
+// G1 states are far rarer than DFS nodes, so rebuilding ep only there is
+// much cheaper than permuting it at every node.
+const _epScratch = new Uint8Array(12);
+function epAfterPaths(rootEp, pathA, lenA, pathB, lenB) {
+  _epScratch.set(rootEp);
+  for (let i = 0; i < lenA; i++) {
+    const mep = MOVES[pathA[i]].ep;
+    for (let to = 0; to < 12; to++) _tep[to] = _epScratch[mep[to]];
+    _epScratch.set(_tep);
+  }
+  for (let i = 0; i < lenB; i++) {
+    const mep = MOVES[pathB[i]].ep;
+    for (let to = 0; to < 12; to++) _tep[to] = _epScratch[mep[to]];
+    _epScratch.set(_tep);
+  }
+  return _epScratch;
 }
 const _o2lb = new Int32Array(10 * 32);
 const _o2i = new Int32Array(10 * 32);
@@ -754,9 +878,10 @@ function phase2DFS(corner, edge, slicePerm, depth, bound, prevFace) {
 // When all levels complete within the node cap, no solution below
 // incumbentLen exists with a G1 entry at depth <= maxD1 (S.proven).
 // Returns the best solution found strictly below incumbentLen, or null.
-function searchEnum(cube, cap, incumbentLen, maxD1 = 12) {
+function searchEnum(cube, cap, incumbentLen, maxD1 = 12, minD1 = 0) {
   S.nodes = 0;
   S.cap = cap;
+  S.minG1Total = Infinity;
   S.p1 = [];
   let best = null;
   let limit = incumbentLen - 1;
@@ -766,15 +891,22 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12) {
   const slice0 = sliceOf(work.ep);
   const corner0 = cornerPermOf(work.cp);
   const par0 = parityOf(work.ep);
-  const lb1 = phase1LB(twist0, flip0, slice0, par0);
+  const lb1 = phase1ChildLB(twist0, flip0, slice0, par0);
+  let completedThrough = minD1 - 1;
   let states = [];
+  const tM = twistMove, fM = flipMove, sM = sliceMove, cM = cornerMove18, dCS = distCornerSlice;
+  const pTS = pruneTwistSlice, pFS = pruneFlipSlice, pTF = pruneTwistFlip;
+  const pOff = p1Offsets, pKeys = p1Keys, pDist = p1Dist;
 
-  function dfs(twist, flip, slice, cornerPerm, par, depth, d1, prevFace, lbKnown) {
+  const rootEp = work.ep.slice();
+  function dfs(twist, flip, slice, cornerPerm, par, depth, d1, prevFace, lbKnown, dcsKnown) {
     if (depth === d1) {
       if (twist === 0 && flip === 0 && slice === SOLVED_SLICE) {
-        const edge = edgePermOf(work.ep);
-        const slicePerm = slicePermOf(work.ep);
+        const epNow = epAfterPaths(rootEp, S.p1, d1, null, 0);
+        const edge = edgePermOf(epNow);
+        const slicePerm = slicePermOf(epNow);
         const lb2 = phase2LB(cornerPerm, edge, slicePerm);
+        if (d1 + lb2 < S.minG1Total) S.minG1Total = d1 + lb2;
         if (d1 + lb2 <= limit) {
           // Immediate exact-bound phase-2 attempt: finding a solution here
           // tightens the limit mid-enumeration and prunes the rest of the
@@ -791,24 +923,49 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12) {
       return;
     }
     if (++S.nodes > S.cap) return;
-    if (depth + cornerDist[cornerPerm] > limit) return;
+    if (depth + dcsKnown > limit) return;
     if (depth + lbKnown > d1) return;
     const allowed = ALLOWED1[prevFace + 1];
     const base = depth * 18;
     let n = 0;
+    const needExact = d1 - depth - 1 <= 7;
     for (let k = 0; k < allowed.length; k++) {
       const m = allowed[k];
-      const nt = twistMove[twist * 18 + m];
-      const nf = flipMove[flip * 18 + m];
-      const ns = sliceMove[slice * 18 + m];
+      const nt = tM[twist * 18 + m];
+      const nf = fM[flip * 18 + m];
+      const ns = sM[slice * 18 + m];
+      const nc = cM[cornerPerm * 18 + m];
+      const dcs = dCS[nc * 495 + ns];
+      if (depth + 1 + dcs > limit) continue;
       const npar = (m % 3 === 1) ? par : par ^ 1;
-      let lb = lbTwistSlicePar[(nt * 495 + ns) * 2 + npar];
-      const lbF = lbFlipSlicePar[(nf * 495 + ns) * 2 + npar];
-      if (lbF > lb) lb = lbF;
+      let lb = pTS[nt * 495 + ns];
       if (depth + 1 + lb > d1) continue;
-      const nc = cornerMove18[cornerPerm * 18 + m];
-      if (depth + 1 + cornerDist[nc] > limit) continue;
+      const lbF = pFS[nf * 495 + ns];
+      if (lbF > lb) {
+        lb = lbF;
+        if (depth + 1 + lb > d1) continue;
+      }
+      const lbTF = pTF[nt * 2048 + nf];
+      if (lbTF > lb) {
+        lb = lbTF;
+        if (depth + 1 + lb > d1) continue;
+      }
+      if (needExact && lb <= 7) {
+        const tf = nt * 2048 + nf;
+        const key = tf * 495 + ns;
+        const hi = pOff[tf + 1];
+        let found = -1;
+        for (let idx = pOff[tf]; idx < hi; idx++) {
+          const v = pKeys[idx];
+          if (v === key) { found = idx; break; }
+          if (v > key) break;
+        }
+        lb = found >= 0 ? pDist[found] : 8;
+      }
+      if (depth + 1 + lb > d1) continue;
       _o1lb[base + n] = lb;
+      _o1key[base + n] = lb > dcs ? lb : dcs;
+      _o1dcs[base + n] = dcs;
       _o1m[base + n] = m;
       _o1t[base + n] = nt;
       _o1f[base + n] = nf;
@@ -822,17 +979,15 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12) {
       const j = base + _o1ord[base + k];
       const m = _o1m[j];
       S.p1[depth] = m;
-      permuteEp(work.ep, m);
-      dfs(_o1t[j], _o1f[j], _o1s[j], _o1c[j], _o1p[j], depth + 1, d1, (m / 3) | 0, _o1lb[j]);
-      permuteEp(work.ep, inverseMove(m));
+      dfs(_o1t[j], _o1f[j], _o1s[j], _o1c[j], _o1p[j], depth + 1, d1, (m / 3) | 0, _o1lb[j], _o1dcs[j]);
       if (S.nodes > S.cap) return;
     }
   }
 
   const topD1 = Math.min(maxD1, limit);
-  for (let d1 = lb1; d1 <= topD1; d1++) {
+  for (let d1 = Math.max(lb1, minD1); d1 <= topD1; d1++) {
     states = [];
-    dfs(twist0, flip0, slice0, corner0, par0, 0, d1, -1, lb1);
+    dfs(twist0, flip0, slice0, corner0, par0, 0, d1, -1, lb1, distCornerSlice[corner0 * 495 + slice0]);
     if (S.nodes > S.cap && states.length === 0) break;
     const seen = new Set();
     const uniq = [];
@@ -867,10 +1022,14 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12) {
       if (S.nodes > S.cap || !pending) break;
     }
     if (S.nodes > S.cap) break;
+    // Level fully resolved: no solution <= limit enters G1 at this depth.
+    // Later searches run at a limit no larger, so the level stays resolved.
+    if (!S.quickMode) completedThrough = d1;
     if (S.quickMode && best) break;
     if (d1 + 1 > limit) break;
   }
   S.proven = S.nodes <= S.cap;
+  S.completedThrough = S.proven ? maxD1 : completedThrough;
   return best;
 }
 
@@ -885,13 +1044,18 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12) {
 // found strictly below incumbentLen, or null.
 function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
   S.nodes = 0;
-  S.cap = cap;
+  S.minG1Total = Infinity;
+  // Reserve half the budget for phase-2 completions: collection runs under
+  // collectCap, then the cap rises to the full cap for the slack rounds.
+  const collectCap = Math.floor(cap * 0.5);
+  S.cap = collectCap;
   S.p1 = [];
   S.proven = false;
   let best = null;
   let limit = incumbentLen - 1;
   const work = cloneCube(cube);
   const aMax = Math.max(0, maxD1 - 7);
+  const rootEp = work.ep.slice();
   const states = [];
   const seen = new Map();
   // Collect G1 states reached by shortest table paths from triple idx.
@@ -899,7 +1063,7 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
   // canonical shortest paths (each step moves to a triple whose exact
   // table distance is one smaller), which yields many more distinct G1
   // states for phase 2. Work is charged to S.nodes.
-  const B_PATH_CAP = 8;
+  const B_PATH_CAP = 16;
   function collectFromTable(idx, twist, flip, slice, cornerPerm, depth, prevFace) {
     const distB = p1Dist[idx];
     const d1 = depth + distB;
@@ -912,9 +1076,11 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
         S.nodes += 20;
         S.collects = (S.collects || 0) + 1;
         found++;
-        const edge = edgePermOf(work.ep);
-        const slicePerm = slicePermOf(work.ep);
+        const epNow = epAfterPaths(rootEp, S.p1, depth, bpath, bpath.length);
+        const edge = edgePermOf(epNow);
+        const slicePerm = slicePermOf(epNow);
         const lb2 = phase2LB(cp, edge, slicePerm);
+        if (d1 + lb2 < S.minG1Total) S.minG1Total = d1 + lb2;
         if (d1 + lb2 > limit) return;
         const key = ((cp * 40320 + edge) * 24 + slicePerm) * 7 + (pf + 1);
         const prev = seen.get(key);
@@ -924,6 +1090,9 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
         return;
       }
       const allowed = ALLOWED1[pf + 1];
+      // Order candidate steps by the resulting corner distance so paths
+      // landing on cheap phase-2 corners are enumerated first.
+      const cand = [];
       for (let k = 0; k < allowed.length; k++) {
         const mv = allowed[k];
         const nt = twistMove[t * 18 + mv];
@@ -931,11 +1100,14 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
         const ns = sliceMove[s * 18 + mv];
         const nIdx = p1LookupRaw(p1Key(nt, nf, ns));
         if (nIdx < 0 || p1Dist[nIdx] !== dist - 1) continue;
+        const ncp = cornerMove18[cp * 18 + mv];
+        cand.push({ mv, nt, nf, ns, ncp, cd: distCornerSlice[ncp * 495 + ns] });
+      }
+      cand.sort((a, b) => a.cd - b.cd || a.mv - b.mv);
+      for (const c of cand) {
         S.nodes += 1;
-        bpath.push(mv);
-        permuteEp(work.ep, mv);
-        bdfs(nt, nf, ns, cornerMove18[cp * 18 + mv], dist - 1, (mv / 3) | 0);
-        permuteEp(work.ep, inverseMove(mv));
+        bpath.push(c.mv);
+        bdfs(c.nt, c.nf, c.ns, c.ncp, dist - 1, (c.mv / 3) | 0);
         bpath.pop();
         if (found >= B_PATH_CAP || S.nodes > S.cap) return;
       }
@@ -943,15 +1115,15 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
     bdfs(twist, flip, slice, cornerPerm, distB, prevFace);
   }
 
-  function dfs(twist, flip, slice, cornerPerm, par, depth, prevFace, lbKnown) {
+  function dfs(twist, flip, slice, cornerPerm, par, depth, prevFace, lbKnown, dcsKnown) {
     S.nodes += 2;
     if (S.nodes > S.cap) return;
     const lb1 = lbKnown;
     if (depth + lb1 > maxD1) return;
     if (depth + lb1 > limit) return;
-    if (depth + cornerDist[cornerPerm] > limit) return;
+    if (depth + dcsKnown > limit) return;
     if (lb1 <= 7) {
-      const idx = p1Lookup(p1Key(twist, flip, slice));
+      const idx = p1LookupRaw(p1Key(twist, flip, slice));
       if (idx >= 0) {
         // exact phase-1 distance from the table prunes harder than LB1
         if (depth + p1Dist[idx] > maxD1) return;
@@ -969,15 +1141,16 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
       const nt = twistMove[twist * 18 + m];
       const nf = flipMove[flip * 18 + m];
       const ns = sliceMove[slice * 18 + m];
+      const nc = cornerMove18[cornerPerm * 18 + m];
+      const dcs = distCornerSlice[nc * 495 + ns];
+      if (depth + 1 + dcs > limit) continue;
       const npar = (m % 3 === 1) ? par : par ^ 1;
-      let lb = lbTwistSlicePar[(nt * 495 + ns) * 2 + npar];
-      const lbF = lbFlipSlicePar[(nf * 495 + ns) * 2 + npar];
-      if (lbF > lb) lb = lbF;
+      const lb = phase1ChildLB(nt, nf, ns, npar, Math.min(maxD1, limit) - depth - 1 <= 7);
       if (depth + 1 + lb > maxD1) continue;
       if (depth + 1 + lb > limit) continue;
-      const nc = cornerMove18[cornerPerm * 18 + m];
-      if (depth + 1 + cornerDist[nc] > limit) continue;
       _o1lb[base + n] = lb;
+      _o1key[base + n] = lb > dcs ? lb : dcs;
+      _o1dcs[base + n] = dcs;
       _o1m[base + n] = m;
       _o1t[base + n] = nt;
       _o1f[base + n] = nf;
@@ -991,9 +1164,7 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
       const j = base + _o1ord[base + k];
       const m = _o1m[j];
       S.p1[depth] = m;
-      permuteEp(work.ep, m);
-      dfs(_o1t[j], _o1f[j], _o1s[j], _o1c[j], _o1p[j], depth + 1, (m / 3) | 0, _o1lb[j]);
-      permuteEp(work.ep, inverseMove(m));
+      dfs(_o1t[j], _o1f[j], _o1s[j], _o1c[j], _o1p[j], depth + 1, (m / 3) | 0, _o1lb[j], _o1dcs[j]);
       if (S.nodes > S.cap) return;
     }
   }
@@ -1002,8 +1173,9 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
   const f0 = flipOf(work.eo);
   const s0 = sliceOf(work.ep);
   const par0 = parityOf(work.ep);
-  dfs(t0, f0, s0, cornerPermOf(work.cp), par0, 0, -1, phase1LB(t0, f0, s0, par0));
+  dfs(t0, f0, s0, cornerPermOf(work.cp), par0, 0, -1, phase1ChildLB(t0, f0, s0, par0), distCornerSlice[cornerPermOf(work.cp) * 495 + s0]);
 
+  S.cap = cap;
   states.sort((a, b) => (a.d1 + a.lb2) - (b.d1 + b.lb2));
   const done = new Set();
   for (let slack = 0; slack <= 12; slack++) {
@@ -1164,12 +1336,13 @@ const ATTEMPTS = [
 // One attempt: search the transformed cube for a solution strictly below
 // incumbentLen, map it back, canonicalize and verify. Sets S.proven when
 // the search completed within the cap (no shorter solution exists at all).
-function attemptSolve(cube, cap, incumbentLen, rot, invert, maxD1 = 12, mode = 'enum') {
+function attemptSolve(cube, cap, incumbentLen, rot, invert, maxD1 = 12, mode = 'enum', minD1 = 0) {
   let work = rot ? rotateCube(cube, rot) : cloneCube(cube);
   if (invert) work = invertCube(work);
-  const sol = mode === 'mitm' ? searchBest(work, cap, incumbentLen, maxD1) : searchEnum(work, cap, incumbentLen, maxD1);
+  const sol = mode === 'mitm' ? searchBest(work, cap, incumbentLen, maxD1) : searchEnum(work, cap, incumbentLen, maxD1, minD1);
   S.spent = (S.spent || 0) + S.nodes;
-  S.proven = S.nodes <= S.cap;
+  // Only the complete enumeration proves absence; MITM is a heuristic.
+  S.proven = mode === 'enum' && S.nodes <= S.cap;
   if (!sol) return null;
   let moves = sol;
   if (invert) moves = invertMoves(moves);
@@ -1180,16 +1353,21 @@ function attemptSolve(cube, cap, incumbentLen, rot, invert, maxD1 = 12, mode = '
   return moves;
 }
 
-// Quick solve: identity attempt with early-exit phase 2, retrying with
-// larger caps (and the inverse frame) until a solution exists.
+// Quick solve: a full identity-frame enumeration to depth 12 (its resolved
+// levels are recorded in S.quickCompleted for the set scheduler), retrying
+// with larger caps (and the inverse frame) until a solution exists.
 function solveQuick(cube, cap) {
   if (isSolved(cube)) return [];
-  S.quickMode = true;
+  S.quickCompleted = -1;
   let sol = attemptSolve(cube, cap, 22, null, false, 12, 'enum');
-  if (!sol) sol = attemptSolve(cube, cap * 3, 25, null, false, 12, 'enum');
-  if (!sol) sol = attemptSolve(cube, cap * 3, 25, null, true, 12, 'enum');
-  if (!sol) sol = attemptSolve(cube, cap * 12, 25, null, false, 13, 'enum');
-  S.quickMode = false;
+  S.quickCompleted = S.completedThrough;
+  if (!sol) {
+    S.quickMode = true;
+    sol = attemptSolve(cube, cap * 3, 25, null, false, 12, 'enum');
+    if (!sol) sol = attemptSolve(cube, cap * 3, 25, null, true, 12, 'enum');
+    if (!sol) sol = attemptSolve(cube, cap * 12, 25, null, false, 13, 'enum');
+    S.quickMode = false;
+  }
   return sol;
 }
 
@@ -1214,52 +1392,136 @@ function solveCube(cube, caps) {
 }
 
 // ---------------------------------------------------------------------------
-// Set-level solving: quick pass for all cubes, then improvement passes with
-// escalating caps under one global node budget, longest current solutions
-// first. Fully deterministic.
+// Set-level solving: quick pass for all cubes, then improvement tiers under
+// one global node budget. A complete enumeration proof depends only on the
+// subgroup axis and inversion (orientations within an axis are conjugate),
+// so enum tiers run one representative frame per (axis, invert) pair and
+// proofs transfer across orientations; partial level completions also
+// transfer, letting deeper tiers skip resolved phase-1 depths. Within a
+// tier the cube with the longest current solution goes first. Fully
+// deterministic: every choice is a function of node counts and lengths.
 // ---------------------------------------------------------------------------
 
+const FRAMES = [{ rot: null, invert: false, axis: 0 }, { rot: null, invert: true, axis: 0 }];
+for (const name of Object.keys(ROTATIONS)) {
+  const rot = ROTATIONS[name];
+  const f0 = rot.mapFace[0];
+  const axis = (f0 === 0 || f0 === 3) ? 0 : (f0 === 1 || f0 === 4) ? 1 : 2;
+  FRAMES.push({ rot, invert: false, axis });
+  FRAMES.push({ rot, invert: true, axis });
+}
+
 const BUDGET = {
-  quick: 1000000,
-  globalNodes: 24000000,
-  passes: [
-    { cap: 1200000, maxD1: 12, mode: 'enum' },
-    { cap: 1200000, maxD1: 12, mode: 'enum' },
-    { cap: 9000000, maxD1: 13, mode: 'mitm' },
-    { cap: 3000000, maxD1: 13, mode: 'enum' },
-    { cap: 9000000, maxD1: 13, mode: 'mitm' },
-    { cap: 5000000, maxD1: 13, mode: 'enum' },
-    { cap: 14000000, maxD1: 14, mode: 'mitm' },
-  ],
+  quick: 400000,
+  globalNodes: 6600000,
 };
+
+function frameBound(cube, frame) {
+  let work = frame.rot ? rotateCube(cube, frame.rot) : cloneCube(cube);
+  if (frame.invert) work = invertCube(work);
+  const t = twistOf(work.co), f = flipOf(work.eo), s = sliceOf(work.ep);
+  const lb = phase1ChildLB(t, f, s, parityOf(work.ep));
+  const dcs = distCornerSlice[cornerPermOf(work.cp) * 495 + s];
+  return lb > dcs ? lb : dcs;
+}
 
 function solveSet(cubes, budget) {
   S.spent = 0;
+  const quickCompleted = [];
   const best = cubes.map((c) => {
-    if (isSolved(c)) return [];
+    if (isSolved(c)) { quickCompleted.push(-1); return []; }
     const s = solveQuick(c, budget.quick);
+    quickCompleted.push(S.quickCompleted);
     return s && verifySolution(c, s) ? s : null;
   });
-  // provenAt[i]: map frame index -> largest maxD1 proven complete there.
-  // A proof in one frame at d1<=12 does not block deeper or rotated tries.
-  const provenAt = cubes.map(() => new Map());
-  for (let pass = 0; pass < budget.passes.length; pass++) {
-    if (S.spent >= budget.globalNodes) break;
-    const frameIdx = (pass + 1) % ATTEMPTS.length;
-    const [rot, invert] = ATTEMPTS[frameIdx];
-    const order = cubes
-      .map((c, i) => ({ i, len: best[i] ? best[i].length : 25 }))
-      .filter((x) => x.len > 14 && (provenAt[x.i].get(frameIdx) || 0) < budget.passes[pass].maxD1)
-      .sort((a, b) => b.len - a.len || a.i - b.i);
-    if (order.length === 0) continue;
-    for (const { i } of order) {
-      const remaining = budget.globalNodes - S.spent;
-      if (remaining <= 0) break;
-      const cap = Math.min(budget.passes[pass].cap, remaining);
-      const incumbent = best[i] ? best[i].length : 25;
-      const better = attemptSolve(cubes[i], cap, incumbent, rot, invert, budget.passes[pass].maxD1, budget.passes[pass].mode);
-      if (better) best[i] = better;
-      if (S.proven) provenAt[i].set(frameIdx, budget.passes[pass].maxD1);
+  const lenOf = (i) => (best[i] ? best[i].length : 25);
+  // Per-cube frame bounds, axis representatives and orderings.
+  const axisOrder = [];
+  const frameOrder = [];
+  const axisRep = [];
+  for (let i = 0; i < cubes.length; i++) {
+    const bounds = FRAMES.map((fr) => frameBound(cubes[i], fr));
+    const order = FRAMES.map((_, f) => f).sort((a, b) => bounds[a] - bounds[b] || a - b);
+    frameOrder.push(order);
+    const rep = new Array(6).fill(-1);
+    for (const f of order) {
+      const key = FRAMES[f].axis * 2 + (FRAMES[f].invert ? 1 : 0);
+      if (rep[key] < 0) rep[key] = f;
+    }
+    axisRep.push(rep);
+    axisOrder.push([0, 1, 2, 3, 4, 5].sort((a, b) => bounds[rep[a]] - bounds[rep[b]] || a - b));
+  }
+  // completed[i]: axisKey -> deepest phase-1 level proven resolved.
+  // promise[i]: axisKey -> smallest d1+lb2 seen at a G1 state (potential).
+  const completed = cubes.map((_, i) => {
+    const m = new Map();
+    if (quickCompleted[i] >= 0) m.set(0, quickCompleted[i]);
+    return m;
+  });
+  const promise = cubes.map(() => new Map());
+  // Unified escalation pool: each (cube, axis) combo climbs cap stages for
+  // maxD1 13, then 14, then 15. The next attempt is the combo with the
+  // largest potential (current length minus promised total); untried
+  // combos promise 17. Ties: shallower stage, longer cube, lower cube,
+  // earlier axis order. All choices are functions of node counts.
+  const STAGES = [
+    { maxD1: 12, cap: 150000 }, { maxD1: 13, cap: 900000 }, { maxD1: 13, cap: 2200000 },
+    { maxD1: 14, cap: 1200000 }, { maxD1: 14, cap: 5000000 }, { maxD1: 14, cap: 14000000 },
+    { maxD1: 15, cap: 8000000 },
+  ];
+  const stageOf = cubes.map(() => new Map());
+  while (S.spent < budget.globalNodes) {
+    let pick = -1, pickKey = -1, pickStage = -1, pickEV = -Infinity, pickOrd = Infinity;
+    for (let i = 0; i < cubes.length; i++) {
+      const len = lenOf(i);
+      if (len <= 14) continue;
+      for (let p = 0; p < axisOrder[i].length; p++) {
+        const axisKey = axisOrder[i][p];
+        let st = stageOf[i].get(axisKey) ?? 0;
+        const done = completed[i].get(axisKey) ?? -1;
+        while (st < STAGES.length && done >= STAGES[st].maxD1) st++;
+        if (st >= STAGES.length) continue;
+        const prom = promise[i].has(axisKey) ? promise[i].get(axisKey) : 17;
+        // Deeper phase-1 stages are lottery tickets: discount their pull
+        // until shallower work is exhausted.
+        const pot = (len - prom) * (STAGES[st].maxD1 >= 14 ? 0.3 : 1);
+        if (pot > pickEV || (pot === pickEV && (st < pickStage || (st === pickStage && (len > lenOf(pick) || (len === lenOf(pick) && p < pickOrd)))))) {
+          pick = i; pickKey = axisKey; pickStage = st; pickEV = pot; pickOrd = p;
+        }
+      }
+    }
+    if (pick < 0) break;
+    const stage = STAGES[pickStage];
+    const done = completed[pick].get(pickKey) ?? -1;
+    const frame = FRAMES[axisRep[pick][pickKey]];
+    const cap = Math.min(stage.cap, budget.globalNodes - S.spent);
+    const better = attemptSolve(cubes[pick], cap, lenOf(pick), frame.rot, frame.invert, stage.maxD1, 'enum', done + 1);
+    if (better) best[pick] = better;
+    if (S.completedThrough > done) completed[pick].set(pickKey, S.completedThrough);
+    // Promise is the latest attempt's smallest G1 total bound: deeper
+    // attempts supersede optimistic bounds from shallower levels.
+    if (S.minG1Total !== Infinity) promise[pick].set(pickKey, S.minG1Total);
+    stageOf[pick].set(pickKey, pickStage + 1);
+  }
+  // MITM diversity pass over all frames if budget remains.
+  if (S.spent < budget.globalNodes) {
+    const tried = cubes.map(() => new Set());
+    while (S.spent < budget.globalNodes) {
+      let pick = -1, pickOrd = Infinity;
+      for (let i = 0; i < cubes.length; i++) {
+        if (lenOf(i) <= 14) continue;
+        for (let p = 0; p < frameOrder[i].length; p++) {
+          if (tried[i].has(p)) continue;
+          if (pick < 0 || lenOf(i) > lenOf(pick) || (lenOf(i) === lenOf(pick) && p < pickOrd)) { pick = i; pickOrd = p; }
+          break;
+        }
+      }
+      if (pick < 0) break;
+      tried[pick].add(pickOrd);
+      const frame = FRAMES[frameOrder[pick][pickOrd]];
+      const cap = Math.min(4000000, budget.globalNodes - S.spent);
+      const better = attemptSolve(cubes[pick], cap, lenOf(pick), frame.rot, frame.invert, 14, 'mitm', 0);
+      if (better) best[pick] = better;
     }
   }
   return best;
@@ -1285,7 +1547,7 @@ function main() {
 
 // Exports for the test harness; the grader path runs main() only.
 export { buildTables, cubeFromFacelets, cubeToFacelets, solvedCube, applyMoves, isSolved, solveQuick, solveCube, solveSet, movesToString, verifySolution, BUDGET, searchBest, searchEnum, attemptSolve, ROTATIONS, rotateCube, canonicalize, invertCube, invertMoves, S, twistOf, flipOf, sliceOf, cornerPermOf, edgePermOf, slicePermOf, phase1LB, phase2LB, cloneCube };
-export function _tables() { return { twistMove, flipMove, sliceMove, cornerMove, edgeMove, slicePermMove, cornerMove18, cornerDist, pruneTwistSlice, pruneFlipSlice, pruneTwistFlip, pruneCornerSlice, pruneEdgeSlice, SOLVED_SLICE }; }
+export function _tables() { return { twistMove, flipMove, sliceMove, cornerMove, edgeMove, slicePermMove, cornerMove18, cornerDist, distCornerSlice, pruneTwistSlice, pruneFlipSlice, pruneTwistFlip, pruneCornerSlice, pruneEdgeSlice, SOLVED_SLICE }; }
 
 const invokedAsMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (invokedAsMain) main();

@@ -15,22 +15,29 @@ Kociemba two-phase search, strengthened:
 
 - **Phase 1** brings the cube into the subgroup G1 (corner twist 0, edge
   flip 0, slice edges in the slice), guided by three BFS pruning tables
-  (twist×slice, flip×slice, twist×flip) and a corner-permutation distance
-  bound.
+  (twist×slice, flip×slice, twist×flip), the exact phase-1 distance table
+  (depth ≤ 7) used as a child lower bound, and a (cornerPerm×slice)
+  projection bound on the total remaining moves.
 - **Phase 2** solves inside G1 with the 10 subgroup moves, guided by two
   BFS pruning tables (cornerPerm×slicePerm, edgePerm×slicePerm).
 - Two phase-1 engines search for strictly shorter totals: complete
   enumeration per phase-1 depth (immediate exact-bound phase-2 attempts
   tighten the total mid-enumeration, then slack rounds), and a
-  meet-in-the-middle search against a precomputed exact phase-1 distance
-  table (depth ≤ 7) that enumerates canonical shortest paths to G1.
-- Improvement passes repeat the search on transformed cubes — the inverse
-  cube and whole-cube rotations that change the subgroup axis (UD → RL/FB) —
-  under deterministic node caps (the wall clock is never read, so two runs
-  are byte-identical).
-- The 10 cubes share one global node budget through escalating passes,
-  longest current solutions first. Cubes stop at 14 moves (par is at least
-  14) or when a frame is proven complete.
+  meet-in-the-middle search against the exact phase-1 distance table that
+  enumerates canonical shortest paths to G1 with half its budget reserved
+  for phase-2 completions.
+- Improvement search runs on transformed cubes — the inverse cube and
+  whole-cube rotations that change the subgroup axis (UD → RL/FB). A
+  complete enumeration proof depends only on the axis and inversion, so
+  the scheduler runs one representative frame per (axis, invert) pair and
+  transfers proofs — including partial per-depth completions — across
+  orientations.
+- The 10 cubes share one global node budget through an escalation pool:
+  each (cube, axis) pair climbs cap stages for phase-1 depths 12, 13, 14,
+  15, and the next attempt is always the pair with the largest potential
+  (current length minus the smallest phase-1+phase-2 bound seen). Cubes
+  stop at 14 moves (par is at least 14). All budgets are node counts —
+  the wall clock is never read, so two runs are byte-identical.
 - Every accepted solution is canonicalized and verified on the cubie model
   before use.
 
