@@ -20,12 +20,14 @@
 //     enumeration proof depends only on the axis and inversion, so one
 //     representative frame per (axis, invert) pair is searched and proofs,
 //     including partial per-depth completions, transfer across orientations;
-//   * the 10 cubes of a set share one global node budget through an
-//     escalation pool: each (cube, axis) pair climbs cap stages for phase-1
-//     depths 12-15, always attempting the pair with the largest potential
-//     (current length minus the smallest phase-1+phase-2 bound seen); cubes
-//     stop at 14 moves (par is at least 14). Budgets are node counts only —
-//     the wall clock is never read, so reruns are byte-identical;
+//   * the 10 cubes of a set share one global node budget in phases:
+//     breadth first (every (cube, axis) pair enumerates phase-1 levels to
+//     depth 11, then depth 12 where the smallest phase-1+phase-2 bound
+//     seen leaves two or more moves on the table), then depth-13 and
+//     selective depth-14 attempts on the highest-potential pairs, and a
+//     meet-in-the-middle diversity tail; cubes stop at 14 moves (par is
+//     at least 14). Budgets are node counts only — the wall clock is
+//     never read, so reruns are byte-identical;
 //   * every accepted solution is canonicalized and verified on the cubie
 //     model before use.
 //
@@ -902,6 +904,7 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12, minD1 = 0) {
   function dfs(twist, flip, slice, cornerPerm, par, depth, d1, prevFace, lbKnown, dcsKnown) {
     if (depth === d1) {
       if (twist === 0 && flip === 0 && slice === SOLVED_SLICE) {
+        S.nodes += 4; // ep reconstruction + rank computations below
         const epNow = epAfterPaths(rootEp, S.p1, d1, null, 0);
         const edge = edgePermOf(epNow);
         const slicePerm = slicePermOf(epNow);
@@ -916,6 +919,7 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12, minD1 = 0) {
             best = S.p1.slice(0, d1).concat(S.p2moves.slice(0, S.p2len));
             limit = best.length - 1;
           } else {
+            S.nodes += 6; // state object + path copy allocation
             states.push({ p1: S.p1.slice(0, d1), corner: cornerPerm, edge, slicePerm, lb2, prevFace });
           }
         }
@@ -997,6 +1001,7 @@ function searchEnum(cube, cap, incumbentLen, maxD1 = 12, minD1 = 0) {
       seen.add(key);
       uniq.push(st);
     }
+    S.nodes += uniq.length * 5; // dedup set + sort overhead
     uniq.sort((a, b) => a.lb2 - b.lb2);
     const done = new Set();
     for (let slack = 0; slack <= 12; slack++) {
@@ -1090,6 +1095,7 @@ function searchBest(cube, cap, incumbentLen, maxD1 = 12) {
         return;
       }
       const allowed = ALLOWED1[pf + 1];
+      S.nodes += allowed.length; // one table lookup per candidate below
       // Order candidate steps by the resulting corner distance so paths
       // landing on cheap phase-2 corners are enumerated first.
       const cand = [];
@@ -1413,7 +1419,7 @@ for (const name of Object.keys(ROTATIONS)) {
 
 const BUDGET = {
   quick: 400000,
-  globalNodes: 6600000,
+  globalNodes: 7800000,
 };
 
 function frameBound(cube, frame) {
@@ -1428,10 +1434,12 @@ function frameBound(cube, frame) {
 function solveSet(cubes, budget) {
   S.spent = 0;
   const quickCompleted = [];
+  const quickMinG1 = [];
   const best = cubes.map((c) => {
-    if (isSolved(c)) { quickCompleted.push(-1); return []; }
+    if (isSolved(c)) { quickCompleted.push(-1); quickMinG1.push(Infinity); return []; }
     const s = solveQuick(c, budget.quick);
     quickCompleted.push(S.quickCompleted);
+    quickMinG1.push(S.minG1Total);
     return s && verifySolution(c, s) ? s : null;
   });
   const lenOf = (i) => (best[i] ? best[i].length : 25);
@@ -1459,54 +1467,116 @@ function solveSet(cubes, budget) {
     return m;
   });
   const promise = cubes.map(() => new Map());
-  // Unified escalation pool: each (cube, axis) combo climbs cap stages for
-  // maxD1 13, then 14, then 15. The next attempt is the combo with the
-  // largest potential (current length minus promised total); untried
-  // combos promise 17. Ties: shallower stage, longer cube, lower cube,
-  // earlier axis order. All choices are functions of node counts.
-  const STAGES = [
-    { maxD1: 12, cap: 150000 }, { maxD1: 13, cap: 900000 }, { maxD1: 13, cap: 2200000 },
-    { maxD1: 14, cap: 1200000 }, { maxD1: 14, cap: 5000000 }, { maxD1: 14, cap: 14000000 },
-    { maxD1: 15, cap: 8000000 },
-  ];
-  const stageOf = cubes.map(() => new Map());
-  while (S.spent < budget.globalNodes) {
-    let pick = -1, pickKey = -1, pickStage = -1, pickEV = -Infinity, pickOrd = Infinity;
+  // levelProm[i]: axisKey -> minG1Total of the most recent attempt, which
+  // enumerated only the deepest level tried so far. Deep-phase picks use
+  // it: a shallow promise whose level then completed without a find means
+  // that state's phase-2 gap is large, so it must not keep pulling budget.
+  const levelProm = cubes.map(() => new Map());
+  for (let i = 0; i < cubes.length; i++) {
+    // Quick's minG1 mixes all levels <= 12 at a loose limit, so it seeds
+    // the shallow promise only, never the deepest-level promise.
+    if (quickMinG1[i] !== Infinity) promise[i].set(0, quickMinG1[i]);
+  }
+  const G = budget.globalNodes;
+  const doneOf = (i, key) => completed[i].get(key) ?? -1;
+  const promOf = (i, key) => (promise[i].has(key) ? promise[i].get(key) : doneOf(i, key) >= 11 ? 17 : 99);
+  const lpromOf = (i, key) => (levelProm[i].has(key) ? levelProm[i].get(key) : promOf(i, key));
+  // One enumeration attempt on (cube, axis); updates best/completed/promise.
+  // Promise keeps the minimum d1+lb2 over ALL attempts on the combo: a
+  // deeper attempt enumerates only its own level, so its minG1Total must
+  // not erase the shallower levels' signal.
+  function enumAttempt(i, axisKey, maxD1, capWanted, capLimit) {
+    const done = doneOf(i, axisKey);
+    if (done >= maxD1) return;
+    const cap = Math.min(capWanted, capLimit - S.spent);
+    if (cap <= 0) return;
+    const frame = FRAMES[axisRep[i][axisKey]];
+    const better = attemptSolve(cubes[i], cap, lenOf(i), frame.rot, frame.invert, maxD1, 'enum', done + 1);
+    if (better) best[i] = better;
+    if (S.completedThrough > done) completed[i].set(axisKey, S.completedThrough);
+    if (S.minG1Total !== Infinity && S.minG1Total < (promise[i].has(axisKey) ? promise[i].get(axisKey) : Infinity)) promise[i].set(axisKey, S.minG1Total);
+    if (S.minG1Total !== Infinity) levelProm[i].set(axisKey, S.minG1Total);
+  }
+  // Pick the eligible (cube, axis) combo with the largest potential
+  // (current length minus promised total); ties: lower promise, longer
+  // cube, lower cube index, earlier axis rank. Pure function of lengths
+  // and node-derived promises.
+  function pickCombo(eligible, promFn = promOf, tieFn = null) {
+    let pick = -1, pickKey = -1, pickPot = -Infinity, pickProm = Infinity, pickTie = Infinity, pickRank = Infinity;
     for (let i = 0; i < cubes.length; i++) {
       const len = lenOf(i);
       if (len <= 14) continue;
       for (let p = 0; p < axisOrder[i].length; p++) {
         const axisKey = axisOrder[i][p];
-        let st = stageOf[i].get(axisKey) ?? 0;
-        const done = completed[i].get(axisKey) ?? -1;
-        while (st < STAGES.length && done >= STAGES[st].maxD1) st++;
-        if (st >= STAGES.length) continue;
-        const prom = promise[i].has(axisKey) ? promise[i].get(axisKey) : 17;
-        // Deeper phase-1 stages are lottery tickets: discount their pull
-        // until shallower work is exhausted.
-        const pot = (len - prom) * (STAGES[st].maxD1 >= 14 ? 0.3 : 1);
-        if (pot > pickEV || (pot === pickEV && (st < pickStage || (st === pickStage && (len > lenOf(pick) || (len === lenOf(pick) && p < pickOrd)))))) {
-          pick = i; pickKey = axisKey; pickStage = st; pickEV = pot; pickOrd = p;
+        if (!eligible(i, axisKey, len)) continue;
+        const prom = promFn(i, axisKey);
+        const pot = len - prom;
+        const tie = tieFn ? tieFn(i, axisKey) : 0;
+        if (pot > pickPot || (pot === pickPot && (prom < pickProm || (prom === pickProm && (tie < pickTie || (tie === pickTie && (len > lenOf(pick) || (len === lenOf(pick) && p < pickRank)))))))) {
+          pick = i; pickKey = axisKey; pickPot = pot; pickProm = prom; pickTie = tie; pickRank = p;
         }
       }
     }
-    if (pick < 0) break;
-    const stage = STAGES[pickStage];
-    const done = completed[pick].get(pickKey) ?? -1;
-    const frame = FRAMES[axisRep[pick][pickKey]];
-    const cap = Math.min(stage.cap, budget.globalNodes - S.spent);
-    const better = attemptSolve(cubes[pick], cap, lenOf(pick), frame.rot, frame.invert, stage.maxD1, 'enum', done + 1);
-    if (better) best[pick] = better;
-    if (S.completedThrough > done) completed[pick].set(pickKey, S.completedThrough);
-    // Promise is the latest attempt's smallest G1 total bound: deeper
-    // attempts supersede optimistic bounds from shallower levels.
-    if (S.minG1Total !== Infinity) promise[pick].set(pickKey, S.minG1Total);
-    stageOf[pick].set(pickKey, pickStage + 1);
+    return pick < 0 ? null : { i: pick, axisKey: pickKey };
   }
-  // MITM diversity pass over all frames if budget remains.
-  if (S.spent < budget.globalNodes) {
+  // Phase B11 — breadth: every (cube, axis) combo enumerates phase-1
+  // levels up to 11. This is cheap (~10k nodes per combo) and both finds
+  // short tails directly and prices every combo's promise before any
+  // expensive escalation is allowed to consume the budget.
+  for (let rank = 0; rank < 6 && S.spent < G; rank++) {
+    for (let i = 0; i < cubes.length && S.spent < G; i++) {
+      if (lenOf(i) <= 14) continue;
+      enumAttempt(i, axisOrder[i][rank], 11, 120000, G);
+    }
+  }
+  // Phase B12 — complete level 12 on combos whose promise leaves at
+  // least two moves on the table (or promises 17 or better). One attempt
+  // per combo: a combo whose level 12 exceeds the cap keeps its promise
+  // and gets a larger attempt in phase E13 instead of being re-picked.
+  const b12Limit = Math.floor(G * 0.81);
+  const tried12 = cubes.map(() => new Set());
+  // Combos without a deepest-level signal (axis 0, covered by quick's
+  // mixed-level bound) are discounted by one move in every pick. Ties
+  // prefer the cube with fewer level-12 attempts so far, so breadth
+  // reaches every cube instead of deepening a few.
+  const effProm = (i, key) => (levelProm[i].has(key) ? promOf(i, key) : promOf(i, key) + 1);
+  while (S.spent < b12Limit) {
+    const pick = pickCombo((i, key, len) => doneOf(i, key) < 12 && !tried12[i].has(key) && effProm(i, key) <= Math.max(17, len - 2), effProm, (i) => tried12[i].size);
+    if (!pick) break;
+    tried12[pick.i].add(pick.axisKey);
+    enumAttempt(pick.i, pick.axisKey, 12, 220000, b12Limit);
+  }
+  // Phase E13 — level 13 on the highest-potential combos, judged by the
+  // deepest level's promise (see levelProm above). A combo with no
+  // deepest-level signal inherits its cube's best signal, discounted.
+  const e13Limit = Math.floor(G * 0.96);
+  const tried13 = cubes.map(() => new Set());
+  const e13Prom = (i, key) => {
+    if (levelProm[i].has(key)) return levelProm[i].get(key);
+    let m = 99;
+    for (const v of levelProm[i].values()) if (v < m) m = v;
+    return m === 99 ? 99 : m + 1;
+  };
+  while (S.spent < e13Limit) {
+    const pick = pickCombo((i, key, len) => doneOf(i, key) < 13 && !tried13[i].has(key) && e13Prom(i, key) <= len - 2, e13Prom);
+    if (!pick) break;
+    tried13[pick.i].add(pick.axisKey);
+    enumAttempt(pick.i, pick.axisKey, 13, 1150000, e13Limit);
+  }
+  // Phase E14 — deep attempts only where the deepest level still
+  // promises 15 or better: finish an unfinished level 13, else open 14.
+  const e14Limit = Math.floor(G * 0.985);
+  const tried14 = cubes.map(() => new Set());
+  while (S.spent < e14Limit) {
+    const pick = pickCombo((i, key, len) => !tried14[i].has(key) && levelProm[i].has(key) && lpromOf(i, key) <= 15 && len >= 19, lpromOf);
+    if (!pick) break;
+    tried14[pick.i].add(pick.axisKey);
+    enumAttempt(pick.i, pick.axisKey, doneOf(pick.i, pick.axisKey) < 13 ? 13 : 14, 1200000, e14Limit);
+  }
+  // Phase T — MITM diversity tail over all frames with whatever remains.
+  if (S.spent < G) {
     const tried = cubes.map(() => new Set());
-    while (S.spent < budget.globalNodes) {
+    while (S.spent < G) {
       let pick = -1, pickOrd = Infinity;
       for (let i = 0; i < cubes.length; i++) {
         if (lenOf(i) <= 14) continue;
@@ -1519,7 +1589,7 @@ function solveSet(cubes, budget) {
       if (pick < 0) break;
       tried[pick].add(pickOrd);
       const frame = FRAMES[frameOrder[pick][pickOrd]];
-      const cap = Math.min(4000000, budget.globalNodes - S.spent);
+      const cap = Math.min(800000, G - S.spent);
       const better = attemptSolve(cubes[pick], cap, lenOf(pick), frame.rot, frame.invert, 14, 'mitm', 0);
       if (better) best[pick] = better;
     }
